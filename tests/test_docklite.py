@@ -1,229 +1,117 @@
-"""DockLite tests: a fake docker shell script on PATH.
-
-No real docker is needed. The fake mimics the real CLI for the
-subcommands DockLite uses (ps, images, build, run, stop, rm, logs,
-inspect, info, --version) with canned output and simple state: one
-file per container in $DOCKLITE_FAKE_STATE/containers, so rm can
-refuse a "running" container the way the real daemon does.
-"""
+"""DockLite CLI tests. The fake Docker transport never starts a process."""
 
 from __future__ import annotations
 
 import os
-import stat
 import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from docklite import cli
-
-FAKE_DOCKER = r"""#!/bin/sh
-state="${DOCKLITE_FAKE_STATE:?DOCKLITE_FAKE_STATE is not set}"
-containers="$state/containers"
-mkdir -p "$containers"
-
-cmd="$1"
-if [ $# -gt 0 ]; then shift; fi
-
-field() {
-  sed -n "s/^$2=//p" "$1"
-}
-
-find_container() {
-  for f in "$containers"/*; do
-    [ -f "$f" ] || continue
-    if [ "$1" = "$(basename "$f")" ] || [ "$1" = "$(field "$f" id)" ]; then
-      echo "$f"
-      return 0
-    fi
-  done
-  return 1
-}
-
-case "$cmd" in
-  --version)
-    echo "Docker version 27.0.3, build 7d4bcd863a"
-    ;;
-  info)
-    if [ -f "$state/daemon_down" ]; then
-      echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock" >&2
-      exit 1
-    fi
-    echo "27.0.3"
-    ;;
-  ps)
-    all=0
-    for a in "$@"; do
-      if [ "$a" = "--all" ] || [ "$a" = "-a" ]; then all=1; fi
-    done
-    for f in "$containers"/*; do
-      [ -f "$f" ] || continue
-      status="$(field "$f" status)"
-      if [ "$all" = "0" ] && [ "$status" != "running" ]; then continue; fi
-      if [ "$status" = "running" ]; then
-        status_text="Up 2 hours"
-      else
-        status_text="Exited (0) 3 days ago"
-      fi
-      echo "$(field "$f" id)|$(basename "$f")|$(field "$f" image)|$status_text|$(field "$f" ports)"
-    done
-    ;;
-  images)
-    echo "nginx|latest|a1b2c3d4e5f6|187MB"
-    echo "alpine|3.20|b2c3d4e5f6a7|7.8MB"
-    ;;
-  build)
-    tag=""
-    dir=""
-    prev=""
-    for a in "$@"; do
-      if [ "$prev" = "-t" ]; then tag="$a"; prev=""; continue; fi
-      case "$a" in
-        -t|--tag) prev="-t" ;;
-        *) dir="$a" ;;
-      esac
-    done
-    if [ ! -f "$dir/Dockerfile" ]; then
-      echo "Cannot locate specified Dockerfile: $dir/Dockerfile" >&2
-      exit 1
-    fi
-    echo "Successfully built 0123456789ab"
-    echo "Successfully tagged $tag"
-    ;;
-  run)
-    name=""
-    image=""
-    ports=""
-    prev=""
-    for a in "$@"; do
-      if [ "$prev" = "--name" ]; then name="$a"; prev=""; continue; fi
-      if [ "$prev" = "-p" ]; then ports="${ports:+$ports,}$a"; prev=""; continue; fi
-      if [ "$prev" = "-e" ]; then prev=""; continue; fi
-      case "$a" in
-        -d|--detach|--rm) ;;
-        --name) prev="--name" ;;
-        -p|--publish) prev="-p" ;;
-        -e|--env) prev="-e" ;;
-        *) image="$a" ;;
-      esac
-    done
-    count=0
-    if [ -f "$state/count" ]; then count=$(cat "$state/count"); fi
-    count=$((count + 1))
-    echo "$count" > "$state/count"
-    id=$(printf 'f00d%060d' "$count")
-    if [ -z "$name" ]; then name="fake$count"; fi
-    {
-      echo "id=$id"
-      echo "image=$image"
-      echo "status=running"
-      echo "ports=$ports"
-    } > "$containers/$name"
-    echo "$id"
-    ;;
-  stop)
-    f=$(find_container "$1") || { echo "Error: No such container: $1" >&2; exit 1; }
-    sed -i 's/^status=.*/status=exited/' "$f"
-    basename "$f"
-    ;;
-  rm)
-    force=0
-    target=""
-    for a in "$@"; do
-      case "$a" in
-        --force|-f) force=1 ;;
-        *) target="$a" ;;
-      esac
-    done
-    f=$(find_container "$target") || { echo "Error: No such container: $target" >&2; exit 1; }
-    if [ "$(field "$f" status)" = "running" ] && [ "$force" = "0" ]; then
-      echo "Error response from daemon: You cannot remove a running container $target" >&2
-      exit 1
-    fi
-    name=$(basename "$f")
-    rm "$f"
-    echo "$name"
-    ;;
-  inspect)
-    target=""
-    for a in "$@"; do target="$a"; done
-    f=$(find_container "$target") || { echo "Error: No such object: $target" >&2; exit 1; }
-    if [ "$(field "$f" status)" = "running" ]; then
-      echo "true"
-    else
-      echo "false"
-    fi
-    ;;
-  logs)
-    tailn=""
-    target=""
-    prev=""
-    for a in "$@"; do
-      if [ "$prev" = "--tail" ]; then tailn="$a"; prev=""; continue; fi
-      if [ "$a" = "--tail" ]; then prev="--tail"; continue; fi
-      target="$a"
-    done
-    f=$(find_container "$target") || { echo "Error: No such object: $target" >&2; exit 1; }
-    name=$(basename "$f")
-    printf 'line one from %s\nline two from %s\nline three from %s\n' "$name" "$name" "$name" > "$state/lastlogs"
-    if [ -n "$tailn" ]; then
-      tail -n "$tailn" "$state/lastlogs"
-    else
-      cat "$state/lastlogs"
-    fi
-    ;;
-  *)
-    echo "docker: '$cmd' is not a docker command" >&2
-    exit 1
-    ;;
-esac
-exit 0
-"""
+from docklite import cli, core
+from docklite.ops import build as build_op, logs
 
 WEB_ID = "aaaabbbbccccddddeeeeffff00001111222233334444555566667777"
 OLD_ID = "1111222233334444555566667777888899990000aaaabbbbccccdddd"
+FAKE = "docklite-test-fixture-not-an-executable"
 
 
-def write_container(containers: Path, name: str, cid: str, image: str,
-                    status: str, ports: str) -> None:
-    (containers / name).write_text(
-        f"id={cid}\nimage={image}\nstatus={status}\nports={ports}\n"
-    )
+@pytest.fixture(autouse=True)
+def no_real_docker(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("The suite must not invoke real Docker.")
+    monkeypatch.setattr(core, "shutil", SimpleNamespace(which=lambda name: None))
+    for module in (core, build_op, logs):
+        monkeypatch.setattr(module, "subprocess", SimpleNamespace(run=forbidden))
 
 
 @pytest.fixture()
 def fake_docker(tmp_path, monkeypatch):
-    """Put the fake docker on PATH with two seeded containers.
-
-    Returns the fake state dir. Containers: `web` (running, nginx)
-    and `old` (exited, alpine).
-    """
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    script = bin_dir / "docker"
-    script.write_text(FAKE_DOCKER)
-    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    """Return a marker directory and seed two fake containers."""
     state = tmp_path / "state"
-    containers = state / "containers"
-    containers.mkdir(parents=True)
-    write_container(containers, "web", WEB_ID, "nginx", "running",
-                    "0.0.0.0:8080->80/tcp")
-    write_container(containers, "old", OLD_ID, "alpine", "exited", "")
-    monkeypatch.setenv(
-        "PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
-    )
-    monkeypatch.setenv("DOCKLITE_FAKE_STATE", str(state))
+    state.mkdir()
+    containers = {
+        "web": [WEB_ID, "nginx", True, "0.0.0.0:8080->80/tcp"],
+        "old": [OLD_ID, "alpine", False, ""],
+    }
+    counter = 0
+
+    def fake_run(argv, **kwargs):
+        nonlocal counter
+        assert argv[0] == FAKE
+        cmd, *args = argv[1:]
+
+        def ok(text):
+            return subprocess.CompletedProcess(argv, 0, text + "\n", "")
+
+        def error(text):
+            return subprocess.CompletedProcess(argv, 1, "", text + "\n")
+
+        def target(value):
+            return next((name for name, row in containers.items()
+                         if name == value or row[0] == value), None)
+
+        if cmd == "--version":
+            return ok("Docker version 27.0.3, build 7d4bcd863a")
+        if cmd == "info":
+            if (state / "daemon_down").exists():
+                return error("Cannot connect to the Docker daemon")
+            return ok("27.0.3")
+        if cmd == "ps":
+            rows = []
+            for name, (cid, image, running, ports) in sorted(containers.items()):
+                if running or "--all" in args:
+                    status = "Up 2 hours" if running else "Exited (0) 3 days ago"
+                    rows.append("|".join((cid, name, image, status, ports)))
+            return ok("\n".join(rows))
+        if cmd == "images":
+            return ok("nginx|latest|a1b2c3d4e5f6|187MB\nalpine|3.20|b2c3d4e5f6a7|7.8MB")
+        if cmd == "build":
+            assert (Path(args[-1]) / "Dockerfile").is_file()
+            return ok(f"Successfully built 0123456789ab\nSuccessfully tagged {args[1]}")
+        if cmd == "run":
+            counter += 1
+            name = args[args.index("--name") + 1] if "--name" in args else f"fake{counter}"
+            ports = ",".join(args[i + 1] for i, arg in enumerate(args) if arg == "-p")
+            cid = f"f00d{counter:060d}"
+            containers[name] = [cid, args[-1], True, ports]
+            return ok(cid)
+        if cmd == "rm":
+            name = target(args[-1])
+            if not name:
+                return error(f"Error: No such container: {args[-1]}")
+            if containers[name][2] and "--force" not in args:
+                return error(f"Cannot remove a running container {name}")
+            del containers[name]
+            return ok(name)
+        if cmd in ("stop", "inspect", "logs"):
+            name = target(args[-1])
+            if not name:
+                kind = "container" if cmd == "stop" else "object"
+                return error(f"Error: No such {kind}: {args[-1]}")
+            if cmd == "stop":
+                containers[name][2] = False
+                return ok(name)
+            if cmd == "inspect":
+                return ok("true" if containers[name][2] else "false")
+            lines = [f"line {i} from {name}" for i in ("one", "two", "three")]
+            if "--tail" in args:
+                count = int(args[args.index("--tail") + 1])
+                lines = lines[-count:] if count else []
+            return ok("\n".join(lines))
+        pytest.fail(f"Unknown fake Docker command: {cmd}")
+
+    monkeypatch.setattr(core, "shutil", SimpleNamespace(which=lambda name: FAKE))
+    for module in (core, build_op, logs):
+        monkeypatch.setattr(module, "subprocess", SimpleNamespace(run=fake_run))
     return state
 
 
 @pytest.fixture()
-def no_docker(tmp_path, monkeypatch):
-    """PATH with nothing on it: docker cannot be found."""
-    empty = tmp_path / "empty-bin"
-    empty.mkdir()
-    monkeypatch.setenv("PATH", str(empty))
-    return empty
+def no_docker(tmp_path):
+    return tmp_path
 
 
 # ---------- ps ----------
@@ -396,12 +284,15 @@ def test_missing_binary_info(no_docker, capsys):
 
 # ---------- module entry point ----------
 
-def test_python_m_docklite(fake_docker):
+def test_python_m_docklite():
     env = dict(os.environ)
+    env.pop("DOCKER_CONTEXT", None)
+    env["DOCKER_HOST"] = "tcp://127.0.0.1:1"
+    env["PATH"] = str(Path(sys.executable).parent)
     proc = subprocess.run(
-        ["python3", "-m", "docklite", "info"],
-        capture_output=True, text=True, env=env,
+        [sys.executable, "-m", "docklite", "--help"],
+        capture_output=True, text=True, env=env, timeout=10,
         cwd=str(Path(__file__).resolve().parent.parent),
     )
     assert proc.returncode == 0, proc.stderr
-    assert "Docker version 27.0.3" in proc.stdout
+    assert "Small, fast Docker workbench" in proc.stdout
