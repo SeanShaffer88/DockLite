@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "DockLite"
+version = "1.0.0"
+description = "Small, fast, CLI-first Docker workbench driving the docker binary."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "Sean Shaffer"}]
+keywords = ["docker", "containers", "cli"]
+dependencies = []
+
+[project.scripts]
+docklite = "docklite.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["docklite*"]
